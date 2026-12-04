@@ -24,6 +24,7 @@ from evaluation import (
     aggregate,
     alert_diagnostics,
     baselines,
+    compare_alert_periods,
     mature_windows,
     paired_interval,
     reliability,
@@ -179,6 +180,10 @@ def run(path, output):
             s.lower.sum() + s.unknown.sum(),
         )
     replay(test, {**baselines(final, test), "logistic": p}, output)
+    periods = compare_alert_periods(bounds.loc[bounds.merchant_id.eq("m_meridian")], AS_OF)
+    periods.to_csv(output / "meridian_alert_periods.csv")
+    print("Meridian cell half-hours with at least one 1% flag, actual vs all-failed outcomes")
+    print(periods.to_string())
 
 
 if __name__ == "__main__":

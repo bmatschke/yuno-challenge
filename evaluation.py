@@ -3,7 +3,7 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
 
-from approvals import CELL, KEY
+from approvals import CELL, GRACE, KEY
 
 
 def baselines(train, test):
@@ -53,6 +53,7 @@ def alert_diagnostics(data, p):
 
 def summarize(w, data, p):
     error = w.expected - w.observed
+    multiple = w.n.gt(1)
     return dict(
         attempts=len(data),
         windows=len(w),
@@ -60,6 +61,8 @@ def summarize(w, data, p):
         expected=w.expected.sum(),
         bias_pp=100 * error.sum() / w.n.sum(),
         mae=error.abs().mean(),
+        multi_attempt_windows=int(multiple.sum()),
+        multi_attempt_mae=error[multiple].abs().mean(),
         rmse=np.sqrt((error**2).mean()),
         bias_per_window=error.mean(),
         p95_deficit=error.quantile(0.95),
@@ -71,6 +74,37 @@ def summarize(w, data, p):
         logloss=log_loss(data.y, p),
         auc=roc_auc_score(data.y, p),
     )
+
+
+def compare_alert_periods(mature, cutoff):
+    """Compare two alert rules on identical complete, nonempty half-hours per cell."""
+    block = pd.Timedelta(minutes=30)
+    data = mature.assign(half_hour=mature.created_at.dt.floor("30min"))
+    block_due = data.half_hour + block + data.payment_method.map(GRACE)
+    complete = data.groupby(["half_hour", *CELL]).known.transform("all")
+    data = data.loc[block_due.le(cutoff) & complete]
+
+    rows = []
+    for minutes in (5, 30):
+        window = data.created_at.dt.floor(f"{minutes}min")
+        batch = data.assign(window=window, close=window + pd.Timedelta(minutes=minutes))
+        w = alert_diagnostics(batch, batch.p).reset_index()
+        flags = w.assign(
+            half_hour=pd.to_datetime(w.window, utc=True).dt.floor("30min"),
+            observed_flag=w["tail"].le(0.01),
+            all_failed_flag=w.zero_tail.le(0.01),
+        )
+        blocks = flags.groupby(["half_hour", *CELL])[["observed_flag", "all_failed_flag"]].any()
+        rows.append(
+            {
+                "rule_minutes": minutes,
+                "attempts": len(data),
+                "cell_half_hours": len(blocks),
+                "blocks_flagged_observed": int(blocks.observed_flag.sum()),
+                "blocks_flagged_all_failed": int(blocks.all_failed_flag.sum()),
+            }
+        )
+    return pd.DataFrame(rows).set_index("rule_minutes")
 
 
 def reliability(w):

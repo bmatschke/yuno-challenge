@@ -1,12 +1,151 @@
 # Expected approvals for Meridian Mercado
 
-**Request changes on the queued PR.** Its AUC of 1.000 comes from a provider response that identifies the label exactly. A pre-dispatch request cannot supply it.
+**Request changes on the queued PR.** It scores 1.000 AUC because a provider response identifies the outcome. That response arrives after the service needs its prediction.
 
-**Shadow the replacement model and change when the service counts outcomes.** On 3,296 held-out Meridian cell-windows, the replacement reduced mean absolute error from 0.422 to 0.380 approvals versus a historical cell rate. Timing had a larger effect on paging. The same PIX attempts triggered 44 flags at window close and three after 20 minutes, with scores and threshold held fixed. Meridian’s actual paging rule and incident history were unavailable.
+**Run the replacement on live traffic in shadow before enabling pages.** On Meridian’s held-out traffic it reduced mean absolute error from 0.422 to 0.380 approvals per five-minute window. Only 60 of 580 PIX approvals were visible at window close. The same scores triggered 44 flags at close and three after 20 minutes under an illustrative paging rule.
+
+[Model and data](#r1-build-the-model) · [Alert evaluation](#r2-evaluate-the-model-in-five-minute-alert-windows) · [PR review](#r3-review-of-pipeline_prpy) · [Answer to Nova](#s1-a-written-answer-to-m_nova) · [Production plan](#s2-a-short-production-plan) · [Reproduce](#reproduce)
+
+## ML Reasoning
+
+### R1. Build the model
+
+After routing selects a provider and before dispatch, the model predicts the probability that this attempt will be approved. It uses logistic regression with one-hot categories. L2 regularization limits the influence of rare BINs.
+
+#### Which attempts count as approvals?
+
+- **Traffic.** From 67,769 rows, remove 337 exact duplicates and 500 test attempts. Every test was a successful $1 payment by one Kubo payer. The remaining 66,932 attempts are unique by attempt ID and by payment plus attempt number. Train across merchants and evaluate Meridian separately. Its 14,961 BR and 7,616 MX attempts support those two markets. CO has no Meridian observations.
+- **Retries.** Keep each attempt. Among resolved attempts, approval falls from 68.2% on the first try to 39.0% on the second and 22.2% on the third. A payment-level success label would hide earlier failures.
+- **Target.** `APPROVED` counts as one approval. `DECLINED` and `ERROR` count as zero, including 1,180 real errors. `PENDING` is unknown and excluded from training. The 160 pending cards include attempts from August. Selective non-resolution can bias a model trained on known outcomes.
+- **When labels are ready.** We treat `updated_at` as the time a terminal status became visible. Before validation, the longest observed delays from creation were 30 seconds for CARD, 19m59s for PIX and 72 hours for OXXO. We wait 1 minute, 20 minutes and 72 hours respectively **after the creation window closes**. This applies even to early successes. At the snapshot boundary, 47 vouchers in immature windows had approved and 114 were pending. Taking only the known outcomes would yield 100% approval, versus 54.6% across mature vouchers.
+
+#### What the scorer can know
+
+##### The 14 CSV columns used for prediction
+
+| Request columns | How and why they enter the model |
+|---|---|
+| `merchant_id`, `country`, `payment_method`, `provider` | Use the chosen route, including country × method × provider. Initial training approval rates ranged from 58.1% to 68.1% across merchants and from 53.8% for OXXO to 89.3% for PIX. |
+| `bin6`, `card_brand`, `card_type`, `issuer_country` | Encode BIN as a string, brand and type as categories, and issuer as domestic or foreign for cards. All four fields were present on every training card and absent on PIX/OXXO. Domestic cards approved at 67.0% versus 36.0% for foreign cards. Prepaid cards approved at 48.4% versus 64.2% for credit cards. |
+| `amount_usd`, `installments`, `attempt_number`, `created_at` | Use log amount with a separate card slope, installment and attempt categories, and six-hour UTC blocks. Approval was 73.4% in the cheapest amount quartile and 56.4% in the most expensive. It also varied by installments (64.8% for one, 59.8% for twelve) and time (60.8% at 00–06 UTC, 65.4% at 12–18 UTC). |
+| `payer_attempts_7d`, `payer_fail_share_7d` | Count prior attempts from seven days before creation through one hour before creation. Calculate fail share using outcomes known by that cutoff. Reconstructing both fields matched all 67,432 unique rows to CSV precision. Use log count and a missing-share indicator with a 0.5 fill. In 322 rows with positive history the share was still unknown. |
+
+##### The 11 CSV columns excluded from prediction
+
+| Columns | Role or reason for exclusion |
+|---|---|
+| `transaction_id`, `payment_id`, `payer_id` | Used for deduplication, retry grouping and history lookup. Direct payer identity invites memorization. The extract contains 3,923 single-attempt payers. |
+| `is_test`, `currency`, `is_3ds` | Test status filters rows. Currency maps one-to-one to country and the request supplies a USD amount. The 10,840 positive 3DS flags in the initial fit lack a timestamp distinguishing an authentication request from its completion. Exclude the flag until its timing is confirmed. |
+| `status`, `updated_at` | Construct the label and check its availability. |
+| `response_code`, `provider_latency_ms` | Both arrive after dispatch. The response code alone reproduces the approval label. |
+| `payer_lifetime_approvals` | Equals each payer’s total approvals across the **whole extract** on every unique row. For all 3,923 single-attempt payers it directly reveals the label. |
+
+### R2. Evaluate the model in five-minute alert windows
+
+#### Forward replay and calibration
+
+| Stage | Attempt creation dates (UTC) | Eligible attempts | Use |
+|---|---|---:|---|
+| Train | Aug 3–Sep 27 | 44,262 | Fit six candidates |
+| Validate | Sep 28–Oct 11 | 11,061 | Select regularization and whether to use BIN by window count RMSE |
+| Refit | Aug 3–Oct 11 | 55,534 | Fit the selected model and both baselines, then freeze them |
+| Test | Oct 12–25 | 10,866 | Replay future traffic once |
+
+Each split uses only labels mature by its cutoff. A one-hour gap before validation and test exceeds the longest retry chain (57m28s). The run checks that payment IDs never cross an evaluation boundary. Validation selected `C=0.03` with BIN (RMSE 0.4624, versus 0.4656 without BIN at the same strength).
+
+Of 11,102 real test attempts, 10,933 were due by Oct 26 00:00 UTC. The 56 windows with unknown outcomes accounted for 67 attempts. We excluded those whole windows from exact comparisons. Across **all due Meridian windows**, even assigning each unknown either outcome gives 2,515–2,531 approvals against 2,502.5 expected.
+
+**Count accuracy.** For each five-minute UTC window and merchant/country/method/provider cell, sum the probabilities and compare with actual approvals. MAE weights each nonempty window equally. RMSE penalizes large misses more heavily. Both baselines use past data. Global uses the overall approval rate. Historical cell smooths its rate with 20 pseudo-attempts at the merchant/country/method rate, with a global fallback.
+
+| Held-out traffic | Predictor | Expected | Observed | Count MAE | Count RMSE |
+|---|---|---:|---:|---:|---:|
+| Meridian · 3,296 windows | Global | 2,359.7 | 2,513 | 0.459 | 0.494 |
+| | Historical cell | 2,482.5 | 2,513 | 0.422 | 0.477 |
+| | Model | 2,491.6 | 2,513 | **0.380** | **0.452** |
+| All merchants · 9,902 windows | Global | 7,042.1 | 7,067 | 0.469 | 0.502 |
+| | Historical cell | 7,047.1 | 7,067 | 0.445 | 0.489 |
+| | Model | 7,074.2 | 7,067 | **0.398** | **0.460** |
+
+On Meridian, the model reduced MAE by 0.043 approvals per window (95% interval 0.039–0.047, resampling the 14 test days together across models). Most windows contain a single attempt. **On the 320 windows with multiple attempts**, the model still improved MAE from 0.573 to 0.543.
+
+**Calibration.** Group Meridian windows by predicted approval rate, then divide total expected and observed approvals in each band by its attempt count.
+
+| Predicted band | Attempts | Expected rate | Observed rate |
+|---|---:|---:|---:|
+| 0–40% | 269 | 29.2% | 33.8% |
+| 40–60% | 712 | 51.9% | 48.9% |
+| 60–80% | 1,638 | 70.4% | 71.6% |
+| 80–100% | 1,022 | 87.1% | 88.3% |
+
+The model underpredicted Meridian by 0.59 percentage points overall and overpredicted MX CARD/LUMEN by 2.98 points. ORBITPAY first appeared on Oct 12, so its provider and route coefficients contributed zero. On its 699 complete test attempts across merchants, the model expected 423.2 approvals and observed 407.
+
+#### What would have paged Priya?
+
+Priya’s actual rule and incident labels were unavailable. Our illustrative rule flags a window when the probability of seeing that few approvals or fewer is at most 5%. We use the exact Poisson-binomial lower tail. It assumes conditionally independent attempts, which retries and shared failures can violate.
+
+| Meridian method | Expected approvals | Visible at close | Visible when due | Flags at close | Flags when due |
+|---|---:|---:|---:|---:|---:|
+| CARD | 1,802.1 | 1,818 | 1,818 | 2 | 2 |
+| PIX | 574.1 | 60 | 580 | 44 | 3 |
+| OXXO | 115.4 | 0 | 115 | 0 | 0 |
+
+After waiting for outcomes, the model flagged **5 of 3,296 windows** and the cell baseline flagged **3**. Better count estimates alone would not justify paging. Incident review is needed to determine which flags were false.
+
+**Would a longer window catch an outage?** We replayed 2,100 complete, nonempty Meridian cell half-hours at a 1% threshold. Each half-hour counts once if any check flags it.
+
+| Outcomes in the same half-hours | Check every 5 min | Pool 30 min |
+|---|---:|---:|
+| Recorded approvals | 1 flagged | 2 flagged |
+| Simulated sustained outage (every attempt fails) | 29 flagged | 178 flagged |
+
+The simulation holds traffic and scores fixed. Pooling makes more sustained outages visible, at a cost of up to 25 extra minutes. Even pooled, only 178 of 2,100 half-hours had enough evidence to flag a total outage.
+
+<a name="review-of-the-queued-pr"></a>
+
+### R3. Review of pipeline_pr.py
+
+**Request changes.** Findings are ranked by impact. Line numbers refer to the [original PR](pipeline_pr.py). [Reproduce the checks](audit.py).
+
+1. **Critical · blocker — post-response features (19, 33).** Code `00` identifies all 43,723 approvals and zero other outcomes. Removing the code flag drops the PR’s AUC from 1.000 to 0.743. Removing latency too drops it to 0.724. Pre-dispatch scoring raises a missing-latency error. Remove both features.
+
+2. **Critical · blocker — a score depends on its batch (32–37, 43, 50, 55).** Encoders and mean amount are fit before splitting and recomputed at scoring. The same PAYNOVA attempt changes provider code from 2 to 0 and relative amount from 3.128 to 1.000 when scored alone. The saved artifact contains only the estimator. Freeze the transforms and handle unseen categories. A frozen PR encoder raises on ORBITPAY.
+
+3. **High · blocker — the PR changes the population (24–25).** Dropping rows with missing fields leaves 17,039 of 67,769 rows, all CARD. It loses cold payers, PIX and OXXO while retaining 503 test rows and 99 duplicate rows. It labels 49 pending outcomes as failures. Apply R1’s eligibility and maturity rules.
+
+4. **High · blocker — the evaluation sees future and repeated attempts (43–44).** Training reaches Oct 25 while evaluation starts Aug 3. The two sides share 672 payment IDs and 31 identical attempt IDs. ORBITPAY even has 187 training rows in this split. Use a forward split and check payment overlap.
+
+5. **High · blocker — the metrics cannot establish paging quality (47–49).** AUC and thresholded accuracy omit count calibration and outcome timing. In R2, the same PIX scores produced 44 flags or three depending on when approvals were counted. Replay the consumer’s windows before release.
+
+6. **Medium · follow-up — nominal categories have an artificial order (18, 35–37).** Integer provider and BIN codes permit arbitrary ordered tree splits. Compare nominal encodings on forward validation and include merchant and issuer context, whose rates differ in R1.
+
+<a name="nova-travels-routing-request"></a>
+
+### S1. A written answer to m_nova
+
+Hi Nova team,
+
+**We’d keep both providers for your Mexican card payments.** You’re right that PAYNOVA approved 63.9% of the attempts it received (2,955 of 4,623), compared with 55.0% for LUMEN (941 of 1,712). The mix of cards each provider received matters. Foreign-issued or prepaid cards made up 74.1% of LUMEN’s traffic and just 4.2% of PAYNOVA’s.
+
+Take your largest group, Mexican-issued cards that aren’t prepaid. LUMEN approved about 78 in every 100 attempts in that group. PAYNOVA approved 65. When we give both providers the same mix of domestic and foreign cards, accounting for prepaid status, the estimated rates are **70.6% for LUMEN and 58.3% for PAYNOVA**. A full switch could cost bookings. Other signals used by the router could still affect that comparison, and PAYNOVA saw only nine foreign prepaid attempts.
+
+We’d test a small share of new payments that either provider can handle. Within each card group, we’d assign the first attempt at random and keep retry rules fixed. We’d compare approval and completed bookings by the original assignment. Together we’d set the sample size, the smallest gain worth switching for, and limits on fees, timeouts, latency and chargebacks. We’d stop on harm and expand a group only if even the low end of its estimated gain clears that bar and the limits hold. We’d keep a backup provider available.
+
+The adjusted PAYNOVA-minus-LUMEN difference is −12.2 percentage points (95% interval −16.1 to −8.3, resampling whole payments). Using first attempts alone gives the same direction. The audit prints the count and rate for each group. [Routing analysis](audit.py)
+
+<a name="production-plan-and-next-evidence"></a>
+
+### S2. A short production plan.
+
+- **At dispatch.** Run the replacement in shadow. Filter test traffic and store one immutable score, model version, cell and creation time per attempt ID. Freeze the feature schema, transforms, coefficients, historical baselines, thresholds and maturity rules at release.
+- **Every five minutes.** Deduplicate events, sum stored probabilities per creation window, and count outcomes visible at that tick. Reconcile on the first tick when each method is due. Persist window and page IDs so job retries are idempotent. Monitor aging pending attempts and feed lag separately, including windows held for incomplete data.
+- **Before paging.** Replay logged online requests through the training artifact and compare both features and probabilities. Include unseen BINs/providers, missing payer history and single-attempt batches. The local run checks singleton/batch and serialization parity. Verify request-time USD conversion, the history cutoff and terminal-status visibility against actual event logs.
+- **After launch.** Track volume, new categories, calibration by cell and expected-minus-observed counts. With Priya, adjudicate shadow flags against incidents and review missed incidents too. Agree on false pages per merchant-week and time-to-detection limits before a canary. Roll back to the last approved policy if those limits are breached.
+
+**With more time**, replay several historical cutoffs and confirmed outages, starting with slow PIX outcomes and provider launches. Test whether combining adjacent windows meets Priya’s detection budget under correlated failures. Collect Meridian CO traffic before extending paging there.
 
 ## Reproduce
 
-Use Python 3.10–3.13 (tested with 3.13.15). Place the supplied `transactions.csv` in this directory. Its SHA-256 is `0014eccc05dd6e33544c38e4528c710bd39a2c5387c3fbeaad549d6ed2119fb6`. The original PR is included for comparison.
+Use Python 3.10–3.13 (tested with 3.13.15). Place the challenge’s `transactions.csv` in the repository root. Its SHA-256 is `0014eccc05dd6e33544c38e4528c710bd39a2c5387c3fbeaad549d6ed2119fb6`.
 
 ```sh
 python3 -m venv .venv
@@ -16,138 +155,5 @@ python run.py transactions.csv
 python audit.py transactions.csv
 ```
 
-`run.py` writes the fitted pipeline to `results/approval_model.joblib` and CSVs with metrics, reliability bands, cell totals and individual window replays for all three models. `audit.py` reproduces the data checks, runs the submitted PR in a temporary directory, removes its suspect features one at a time and prints Nova’s routing comparison. To score new requests, load the artifact with joblib and call `approvals.score(model, requests)` with the columns in `approvals.REQUEST`. The extract and generated outputs stay local.
-
-## ML Reasoning
-
-### R1. Build the model
-
-We fit a logistic regression to estimate each attempt’s probability of approval. It uses one-hot encoding for categories and L2 regularization to limit how much weight the model gives to sparse categories such as individual BINs.
-
-#### Which attempts count as approvals?
-
-Score each real attempt after routing and before dispatch. Count approvals in the five-minute UTC window when the attempt was created, keyed by merchant, country, method and provider.
-
-- **Rows and scope.** From 67,769 rows, remove 337 exact duplicates and 500 test attempts to obtain 66,932 real attempts. All tests were $1 approvals for one Kubo payer. The loader checks uniqueness by attempt ID and by payment plus attempt number. Pool the three merchants to learn shared effects and report Meridian separately. Meridian has 14,961 BR attempts, 7,616 MX and zero CO. This extract cannot validate Meridian Colombia.
-- **Retries.** Keep each real attempt once. Among resolved attempts, first, second and third attempts approved at 68.2%, 39.0% and 22.2%. Collapsing to the final payment outcome would hide failures seen by the service. Use `payment_id` to audit split overlap.
-- **Label.** `APPROVED` is 1. `DECLINED` and `ERROR` are 0 because neither produced an approval, including the 1,180 real errors. `PENDING` has an unknown final label. There are 160 pending cards, some dating back to August 3, and 114 pending vouchers, all created in the last three days. The fit estimates approval from resolved, mature attempts. Selective non-resolution can bias it.
-- **Outcome timing.** Use `updated_at` as the time the terminal status became visible, an assumption to verify against status events. Before validation, the maximum observed terminal delays from creation were 30 seconds for CARD, 19m59s for PIX and 72h for OXXO. Compare complete creation windows after close plus 1 minute, 20 minutes and 72 hours, respectively. Require the whole cohort to have aged, even when an individual outcome is already known. Among 161 immature vouchers at the extract boundary, 47 already approved and 114 were pending. Keeping only those early resolved vouchers would report 100% approval. Mature vouchers approved 2,250 of 4,120 (54.6%).
-- **Missing outcomes in the replay.** A due window with any unknown outcome goes to a completion monitor. Exclude that entire window from exact count comparisons. Out of 11,102 real test attempts, 10,933 were due at the conservative snapshot cutoff of Oct 26 00:00 UTC. Of these, 56 pending cards affected 56 windows containing 67 attempts. The remaining 10,866 attempts form the primary test. Including incomplete due windows, total approvals lie between 7,073 and 7,129 against 7,113.64 expected. For Meridian the bounds are 2,515–2,531 against 2,502.47 expected. Even the lower bound exceeds Meridian’s forecast.
-
-#### What the scorer can know
-
-##### The 14 CSV columns used for prediction
-
-The fitted model takes these 14 columns as inputs during both training and pre-dispatch scoring. The right column shows how the model represents them. The input list is defined in [approvals.py](approvals.py) as `REQUEST`.
-
-| CSV columns used | How the model uses them and why |
-|---|---|
-| `merchant_id`, `country`, `payment_method`, `provider` | Known after routing. Use all four plus country × method × provider. In the initial fit, merchant rates range from 58.1% to 68.1%. CARD, PIX and OXXO rates are 61.7%, 89.3% and 53.8%. Provider effects describe the traffic actually routed there. |
-| `bin6`, `card_brand`, `card_type`, `issuer_country` | Encode BIN as a string, brand and type as categories, and issuer location as domestic/foreign. All four are present on every initial-fit card and structurally absent on PIX/OXXO. Domestic cards approved at 67.0% versus 36.0% for foreign cards. Including BIN (450 real values) lowered validation count RMSE. |
-| `amount_usd`, `installments`, `attempt_number`, `created_at` | Use request-time log USD amount with a separate card slope, installment and attempt categories, and six-hour UTC blocks. Initial-fit approval falls from 73.4% in the cheapest quartile to 56.4% in the most expensive. Single-installment attempts approved at 64.8% versus 59.8% for 12 installments. The 00–06 UTC block approved at 60.8% versus 65.4% in 12–18 UTC. Avoid absolute date as a fitted trend. |
-| `payer_attempts_7d`, `payer_fail_share_7d` | Reconstructed both for all 67,432 unique attempts. Count the payer’s creations in the inclusive interval from seven days before scoring to one hour before scoring. Compute fail share only from those with a terminal outcome by that one-hour cutoff. Counts match exactly and shares match CSV rounding. Use log count, a missing-share indicator and a neutral fill of 0.5. In 322 rows with positive history the fail share is still unknown. |
-
-##### The 11 CSV columns excluded from prediction
-
-| CSV columns excluded | Other uses or reason for exclusion |
-|---|---|
-| `transaction_id`, `payment_id`, `payer_id`, `is_test`, `currency` | IDs serve deduplication, retry grouping and history lookup. Direct payer identity adds a memorization path, with 3,923 payers observed just once. Test status is an eligibility filter. Currency maps one-to-one to country here and amount is supplied in USD. |
-| `is_3ds` | Omit until the event contract confirms this is the flag requested before dispatch. The initial fit has 10,840 true flags, all on cards. The extract gives no timestamp distinguishing a request from authentication completed downstream. |
-| `status`, `updated_at`, `response_code`, `provider_latency_ms`, `payer_lifetime_approvals` | Use status and update time only to construct or audit outcomes. The response and latency arrive after dispatch. The lifetime count equals the payer’s **whole-extract** approvals on all 67,432 rows. For every singleton payer it gives away that attempt’s label. |
-
-### R2. Evaluate the model in five-minute alert windows
-
-#### Forward replay and calibration
-
-Fit on Aug 3–Sep 27 (44,262 attempts), select on Sep 28–Oct 11 (11,061), refit on the first ten weeks (55,534) and freeze for Oct 12–25. All boundaries are UTC. Each cohort must be due by its split cutoff. A one-hour gap before validation and test exceeds the longest retry chain (57m28s). The run verifies zero shared payment IDs across fit/evaluation boundaries. Returning payers can recur as in production.
-
-We tried three regularization strengths with and without BIN. Validation count RMSE selected `C=0.03` with BIN (0.4624, versus 0.4656 at the same strength without BIN). An unseen provider receives the learned merchant, country, method and attempt effects. Its unseen provider and route coefficients contribute zero. ORBITPAY first appeared on Oct 12. On its 699 complete test attempts the model expected 423.2 approvals and observed 407, a reason to shadow cold routes.
-
-Both baselines use only final-fit labels. **Global** predicts the historical mean. **Cell** estimates each historical cell rate with 20 pseudo-attempts at the corresponding merchant/country/method rate and uses the global rate if the parent is unseen. For every nonempty test window, sum raw probabilities to get expected count E and sum labels to get observed count O. MAE and RMSE weight each window once. Bias is 100 × Σ(E−O) / Σ(attempts), in percentage points.
-
-| Scope | Predictor | Expected | Observed | Bias (pp) | Count MAE | Count RMSE | Row Brier |
-|---|---|---:|---:|---:|---:|---:|---:|
-| Meridian, 3,296 windows | Global | 2,359.7 | 2,513 | −4.21 | 0.459 | 0.494 | 0.216 |
-| | Cell | 2,482.5 | 2,513 | −0.84 | 0.422 | 0.477 | 0.203 |
-| | Logistic | 2,491.6 | 2,513 | −0.59 | **0.380** | **0.452** | **0.182** |
-| All, 9,902 windows | Global | 7,042.1 | 7,067 | −0.23 | 0.469 | 0.502 | 0.227 |
-| | Cell | 7,047.1 | 7,067 | −0.18 | 0.445 | 0.489 | 0.218 |
-| | Logistic | 7,074.2 | 7,067 | +0.07 | **0.398** | **0.460** | **0.194** |
-
-Meridian’s MAE improvement over Cell was 0.043 approvals per window (95% interval 0.039–0.047, paired bootstrap of 14 UTC days). This quantifies variation within the observed routing regime.
-
-**Meridian reliability.** Group each window by its predicted approval rate E/n. Within each band divide total expected and observed approvals by total attempts.
-
-| Predicted window rate | Windows | Attempts | Predicted | Observed |
-|---|---:|---:|---:|---:|
-| 0–40% | 253 | 269 | 29.2% | 33.8% |
-| 40–60% | 630 | 712 | 51.9% | 48.9% |
-| 60–80% | 1,459 | 1,638 | 70.4% | 71.6% |
-| 80–100% | 954 | 1,022 | 87.1% | 88.3% |
-
-The overall Meridian bias hides overprediction on MX CARD/LUMEN (+2.98 pp) and underprediction on BR CARD/PAYNOVA (−1.81 pp). Nova MX OXXO is another weak slice (94.3 expected, 109 observed on 186 attempts). The generated cell and reliability CSVs include all slices and baselines.
-
-#### What would have paged Priya?
-
-Flag when the probability of O or fewer approvals is at most 5%, using the exact Poisson-binomial lower tail. This illustrative rule assumes conditionally independent attempts. Retries and shared providers can correlate outcomes. Each row below compares the same complete held-out Meridian windows at two observation times.
-
-| Method | Attempts | Expected | Visible approvals at close | Approvals when due | Flags at close | Flags when due |
-|---|---:|---:|---:|---:|---:|---:|
-| CARD | 2,800 | 1,802.1 | 1,818 | 1,818 | 2 | 2 |
-| PIX | 642 | 574.1 | 60 | 580 | 44 | 3 |
-| OXXO | 199 | 115.4 | 0 | 115 | 0 | 0 |
-
-After waiting for outcomes, Logistic flagged 5/3,296 Meridian windows (0.15%) and Cell flagged 3/3,296 (0.09%). The 95th percentile of E−O also rose from 0.71 to 0.79 approvals. Better average count estimates alone would not justify switching paging on. Under the model’s healthy, independent-attempt assumption, the expected number of 5% flags was 2.06 for Logistic. The true false-page rate needs incident adjudication.
-
-**Sparse windows limit detection.** In 2,976 of 3,296 Meridian windows there was only one attempt. With a 1% threshold the model flagged one window. Even forcing *every attempt* to fail could trigger that rule in only 31 windows (0.94%). A quiet pager on this extract can miss a complete outage. Evaluate accumulated evidence across adjacent windows against an explicit detection-delay budget.
-
-<a name="review-of-the-queued-pr"></a>
-
-### R3. Review of pipeline_pr.py
-
-**Request changes.** The findings below are ranked by impact. [Original PR](pipeline_pr.py) · [Reproducible demonstrations](audit.py)
-
-| Rank | Severity / merge | Finding and verification |
-|---|---|---|
-| 1 | Critical · blocker | **Post-response leakage** (19, 33). `response_code == "00"` identifies all 43,723 approvals and zero other outcomes among unique attempts. Median card error latency is 30,000 ms versus 446 ms for approvals. The original PR actually scores **1.000 AUC and accuracy**. On its own split, omitting the code flag drops AUC to 0.743, then omitting latency drops it to 0.724. Calling its scorer pre-dispatch raises a missing-latency error. |
-| 2 | Critical · blocker | **Encoding and scaling change with the batch** (32–37, 43, 50, 55). The PR fits encoders and mean amount before splitting, saves only the estimator, and fits transforms again on each scoring call. The same PAYNOVA attempt has provider code 2 and relative amount 3.128 in the training file, then 0 and 1.000 alone. Passing frozen PR encoders instead raises an unseen-label exception on ORBITPAY. Persist the entire transform with an explicit unknown-category path and check singleton/batch parity. |
-| 3 | High · blocker | **Unsupported population and wrong denominator** (24–25). Complete-case filtering retains 17,039/67,769 rows, all CARD. Missing card fields remove every PIX and OXXO attempt. Missing history removes cold payers. The retained rows still include 503 test rows, 99 duplicate attempt IDs beyond their first occurrence, and 49 pending outcomes silently labeled zero. Restoring non-card rows also requires a voucher maturity policy. |
-| 4 | High · blocker | **Future and related attempts enter evaluation** (43–44). Training reaches Oct 25 while evaluation starts Aug 3. Across the split, 672 payment IDs and 31 identical attempt IDs appear on both sides. ORBITPAY contributes 187 training rows and 52 test rows in the PR despite arriving only in the final fortnight. Use forward, label-mature splits and verify payment disjointness. |
-| 5 | High · blocker | **No test of the quantity driving pages** (47–49). AUC measures ranking and accuracy thresholds individual rows. Both omit expected counts, calibration, late observations and alert burden. The 44-to-3 PIX replay above shows the operational cost even with fixed probabilities. |
-| 6 | Medium · follow-up | **Arbitrary category order and missing context** (18–19, 35–37). Integer codes impose artificial ordered splits on nominal BINs and providers. Merchant and issuer country are absent despite the rate differences above. Compare nominal encodings and feature additions on forward validation after fixing the blockers. |
-
-<a name="nova-travels-routing-request"></a>
-
-### S1. A written answer to m_nova
-
-Hi Nova team,
-
-**We recommend keeping both providers for your Mexican card payments.** You’re right that PAYNOVA approved more of the attempts it received. Looking at attempts with a known outcome, PAYNOVA approved 2,955 of 4,623 (63.9%), while LUMEN approved 941 of 1,712 (55.0%).
-
-The routing history helps explain that gap. Of the attempts sent to LUMEN, 74.1% used a foreign-issued or prepaid card. At PAYNOVA that share was just 4.2%. Take the largest group in your business, Mexican-issued cards that aren’t prepaid. LUMEN approved about 78 out of every 100 attempts in that group, and PAYNOVA approved 65. Moving all of those payments to PAYNOVA could cost you bookings.
-
-When we give both providers the same mix of Mexican-issued and foreign-issued cards, also accounting for which cards are prepaid, the estimated rates are **58.3% for PAYNOVA and 70.6% for LUMEN**. The router may also have used information we can’t see in this extract. A small trial would tell us which provider actually helps more of your customers complete a booking.
-
-We’d start with a small share of new payments that either provider can handle. Within each card group, we’d send the first attempt to a provider at random and keep the retry rules the same. Together we’d agree up front on how many payments to test, what gain in completed bookings would justify a change, and acceptable limits for fees, response times, timeouts and chargebacks. We’d stop early if customers were being harmed. If one provider delivers a clear gain within those limits, we’d gradually move more of that group’s payments to it and keep the other available as a backup.
-
-#### Figures behind the recommendation
-
-| Issuer / type | PAYNOVA attempts | PAYNOVA approval | LUMEN attempts | LUMEN approval |
-|---|---:|---:|---:|---:|
-| Domestic, non-prepaid | 4,429 | 65.2% | 443 | 77.7% |
-| Domestic, prepaid | 54 | 61.1% | 355 | 62.8% |
-| Foreign, non-prepaid | 131 | 25.2% | 857 | 42.1% |
-| Foreign, prepaid | 9 | 33.3% | 57 | 22.8% |
-
-The adjusted difference (PAYNOVA minus LUMEN) is −12.2 percentage points. Resampling whole payments gives a 95% interval from −16.1 to −8.3 points, covering sampling uncertainty only. Using first attempts alone gives adjusted rates of 62.2% and 73.7%, respectively. The foreign prepaid comparison rests on just nine PAYNOVA attempts.
-
-For the trial, record each payment’s original assignment and its assignment probability. Compare first-attempt approvals and final paid bookings by that original assignment, including payments that later retry. Expand a segment only when the lower confidence bound clears the agreed minimum gain and the cost, reliability and fraud limits hold.
-
-<a name="production-plan-and-next-evidence"></a>
-
-### S2. A short production plan.
-
-1. **Ship to shadow.** Version the request schema, history cutoff, transforms, categories, coefficients, model artifact and maturity policy together. Filter test traffic and verify request-time USD conversion. At dispatch record the score, model version, cell, event time and attempt ID. Replay online payloads offline and compare features and scores for cold routes, new BINs, missing history and mixed batches. The local run checks serialization and singleton/batch parity. Verify the history service’s event-time cutoff and lookback at startup.
-2. **Every five minutes**, deduplicate by attempt ID, sum the stored scores per cell-window, join status events as of that call and reconcile counts when each method is due. Process a due window on the first tick after its deadline. Persist window state so retries of the job cannot send duplicate pages. Track late events, pending age and feed completeness separately so a stuck provider cannot quietly suppress alerts. Keep encoders, coefficients, baselines and thresholds frozen between versioned releases.
-3. **Gate paging with Priya.** Join shadow flags to incident tickets and provider timelines. Measure false pages per merchant-week, confirmed incident recall and time to detection, with low-volume cells broken out. Compare five-minute thresholds and multi-window rules against agreed on-call and detection budgets on a later period. Until then keep the merchant-facing pager on its existing approved policy and use a rollback switch for any canary.
-4. **With more time**, run rolling-origin tests across more provider launches and verified incidents. Model extra variation from correlated failures, check subgroup calibration and monitor volume mix, novel categories, missing history, outcome lag, observed-minus-expected counts and alert rate. Investigate persistent card pendings and obtain representative Meridian CO traffic. If immediate PIX or voucher monitoring is required, fit the probability of an approval *by the observation time* or monitor a separate immediate signal such as voucher issuance.
+- **Model and replay.** Under `results/`, `run.py` writes `approval_model.joblib`, `metrics.csv`, `cells.csv`, `reliability.csv`, per-window CSVs and `meridian_alert_periods.csv`. Load the artifact with joblib and call `approvals.score(model, requests)` with the 14 columns in R1. [Model](approvals.py) · [Replay](run.py)
+- **Data evidence, PR review and Nova comparison.** `audit.py` prints the supporting counts, runs the original PR in a temporary directory, and reproduces the feature-removal and routing comparisons. [Audit](audit.py)
