@@ -32,12 +32,21 @@ Score each real attempt after routing and before dispatch. Count approvals in th
 
 ### What the scorer can know
 
-| Inputs | Decision and evidence |
+#### The 14 CSV columns used for prediction
+
+The fitted model takes these 14 columns as inputs during both training and pre-dispatch scoring. The right column shows how the model represents them. The input list is defined in [approvals.py](approvals.py) as `REQUEST`.
+
+| CSV columns used | How the model uses them and why |
 |---|---|
 | `merchant_id`, `country`, `payment_method`, `provider` | Known after routing. Use all four plus country × method × provider. In the initial fit, merchant rates range from 58.1% to 68.1%. CARD, PIX and OXXO rates are 61.7%, 89.3% and 53.8%. Provider effects describe the traffic actually routed there. |
 | `bin6`, `card_brand`, `card_type`, `issuer_country` | Encode BIN as a string, brand and type as categories, and issuer location as domestic/foreign. All four are present on every initial-fit card and structurally absent on PIX/OXXO. Domestic cards approved at 67.0% versus 36.0% for foreign cards. Including BIN (450 real values) lowered validation count RMSE. |
 | `amount_usd`, `installments`, `attempt_number`, `created_at` | Use request-time log USD amount with a separate card slope, installment and attempt categories, and six-hour UTC blocks. Initial-fit approval falls from 73.4% in the cheapest quartile to 56.4% in the most expensive. Single-installment attempts approved at 64.8% versus 59.8% for 12 installments. The 00–06 UTC block approved at 60.8% versus 65.4% in 12–18 UTC. Avoid absolute date as a fitted trend. |
 | `payer_attempts_7d`, `payer_fail_share_7d` | Reconstructed both for all 67,432 unique attempts. Count the payer’s creations in the inclusive interval from seven days before scoring to one hour before scoring. Compute fail share only from those with a terminal outcome by that one-hour cutoff. Counts match exactly and shares match CSV rounding. Use log count, a missing-share indicator and a neutral fill of 0.5. In 322 rows with positive history the fail share is still unknown. |
+
+#### The 11 CSV columns excluded from prediction
+
+| CSV columns excluded | Other uses or reason for exclusion |
+|---|---|
 | `transaction_id`, `payment_id`, `payer_id`, `is_test`, `currency` | IDs serve deduplication, retry grouping and history lookup. Direct payer identity adds a memorization path, with 3,923 payers observed just once. Test status is an eligibility filter. Currency maps one-to-one to country here and amount is supplied in USD. |
 | `is_3ds` | Omit until the event contract confirms this is the flag requested before dispatch. The initial fit has 10,840 true flags, all on cards. The extract gives no timestamp distinguishing a request from authentication completed downstream. |
 | `status`, `updated_at`, `response_code`, `provider_latency_ms`, `payer_lifetime_approvals` | Use status and update time only to construct or audit outcomes. The response and latency arrive after dispatch. The lifetime count equals the payer’s **whole-extract** approvals on all 67,432 rows. For every singleton payer it gives away that attempt’s label. |
